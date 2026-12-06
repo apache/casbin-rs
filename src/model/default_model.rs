@@ -331,13 +331,10 @@ impl Model for DefaultModel {
     }
 
     fn has_policy(&self, sec: &str, ptype: &str, rule: Vec<String>) -> bool {
-        let policy = self.get_policy(sec, ptype);
-        for r in policy {
-            if r == rule {
-                return true;
-            }
-        }
-        false
+        self.model
+            .get(sec)
+            .and_then(|ast_map| ast_map.get(ptype))
+            .is_some_and(|ast| ast.policy.contains(&rule))
     }
 
     fn get_values_for_field_in_policy(
