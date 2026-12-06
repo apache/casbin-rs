@@ -244,6 +244,10 @@ where
 }
 
 fn load_policy_line(line: String, m: &mut dyn Model) {
+    let line = match line.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_owned(),
+        None => line,
+    };
     if line.is_empty() || line.starts_with('#') {
         return;
     }
@@ -266,6 +270,10 @@ fn load_filtered_policy_line(
     m: &mut dyn Model,
     f: &Filter<'_>,
 ) -> bool {
+    let line = match line.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_owned(),
+        None => line,
+    };
     if line.is_empty() || line.starts_with('#') {
         return false;
     }

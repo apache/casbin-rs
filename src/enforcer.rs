@@ -1817,6 +1817,44 @@ g, alice, admin
         all(feature = "runtime-tokio", not(target_arch = "wasm32")),
         tokio::test
     )]
+    async fn test_file_adapters_skip_byte_order_mark() {
+        let path = std::env::temp_dir()
+            .join(format!("casbin_bom_{}.csv", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let mut data = vec![0xEF, 0xBB, 0xBF];
+        data.extend_from_slice(b"p, alice, data1, read\r\ng, bob, alice\r\n");
+        std::fs::write(&path, data).unwrap();
+
+        let adapter = FileAdapter::new(path.clone());
+        let e = Enforcer::new("examples/rbac_model.conf", adapter).await;
+        let adapter = FileAdapter::new_filtered_adapter(path.clone());
+        let filtered = Enforcer::new("examples/rbac_model.conf", adapter).await;
+        let mut filtered = filtered.unwrap();
+        let res = filtered
+            .load_filtered_policy(Filter {
+                p: vec!["alice"],
+                g: vec![],
+            })
+            .await;
+        std::fs::remove_file(&path).unwrap();
+
+        let e = e.unwrap();
+        assert!(e.enforce(("alice", "data1", "read")).unwrap());
+        assert!(e.enforce(("bob", "data1", "read")).unwrap());
+        res.unwrap();
+        assert!(filtered.enforce(("alice", "data1", "read")).unwrap());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
     async fn test_filtered_file_adapter_short_line() {
         let path = std::env::temp_dir()
             .join(format!("casbin_short_line_{}.csv", std::process::id()))
