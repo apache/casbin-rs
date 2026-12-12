@@ -37,6 +37,13 @@ use crate::{error::AdapterError, model::Model, Result};
 // CSV does so that parse_csv_line reads every field back unchanged. Fields
 // with a line break are rejected, because policy files are read one line at a
 // time.
+pub(crate) fn missing_policy_type(line: &str) -> crate::Error {
+    AdapterError(
+        format!("invalid policy rule {:?}: missing policy type", line).into(),
+    )
+    .into()
+}
+
 pub(crate) fn policy_line(ptype: &str, rule: &[String]) -> Result<String> {
     let mut fields = Vec::with_capacity(rule.len() + 1);
     for field in std::iter::once(ptype).chain(rule.iter().map(String::as_str)) {

@@ -30,7 +30,7 @@
 // limitations under the License.
 
 use crate::{
-    adapter::policy_line,
+    adapter::{missing_policy_type, policy_line},
     error::{AdapterError, ModelError},
     util::parse_csv_line,
     Adapter, Filter, Model, Result,
@@ -85,7 +85,7 @@ impl Adapter for StringAdapter {
     async fn load_policy(&mut self, m: &mut dyn Model) -> Result<()> {
         let policies = self.policy.split("\n");
         for line in policies {
-            load_policy_line(line, m);
+            load_policy_line(line, m)?;
         }
         Ok(())
     }
@@ -102,7 +102,7 @@ impl Adapter for StringAdapter {
                 let ptype = &tokens[0];
                 let sec = match ptype.chars().next() {
                     Some(c) => c.to_string(),
-                    None => continue,
+                    None => return Err(missing_policy_type(line)),
                 };
                 let rule = tokens[1..].to_vec();
                 let filter = match sec.as_str() {
@@ -226,13 +226,16 @@ impl Adapter for StringAdapter {
     }
 }
 
-fn load_policy_line(line: &str, m: &mut dyn Model) {
+fn load_policy_line(line: &str, m: &mut dyn Model) -> Result<()> {
     if line.is_empty() || line.starts_with('#') {
-        return;
+        return Ok(());
     }
 
     if let Some(tokens) = parse_csv_line(line) {
         let key = &tokens[0];
+        if key.is_empty() {
+            return Err(missing_policy_type(line));
+        }
 
         if let Some(ref sec) = key.chars().next().map(|x| x.to_string()) {
             if let Some(ast_map) = m.get_mut_model().get_mut(sec) {
@@ -242,12 +245,14 @@ fn load_policy_line(line: &str, m: &mut dyn Model) {
             }
         }
     }
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::StringAdapter;
-    use crate::{Adapter, CoreApi, Filter};
+    use crate::{Adapter, CoreApi, Filter, MgmtApi};
     use crate::{DefaultModel, Enforcer};
 
     #[cfg(target_arch = "wasm32")]
@@ -476,5 +481,60 @@ mod tests {
 
         assert!(enforcer.enforce(("alice", "data1", "read")).unwrap());
         assert!(!enforcer.enforce(("bob", "data2", "write")).unwrap());
+    }
+
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), feature = "runtime-async-std"),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(not(target_arch = "wasm32"), feature = "runtime-tokio"),
+        tokio::test
+    )]
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test)]
+    async fn test_load_policy_rejects_missing_policy_type() {
+        let mut e = Enforcer::new(
+            "examples/rbac_model.conf",
+            StringAdapter::new(
+                "p, alice, data1, read\ng, bob, admin\np, admin, data2, write",
+            ),
+        )
+        .await
+        .unwrap();
+
+        let err = e
+            .set_adapter(StringAdapter::new(
+                "p, carol, data3, read\n, bob, data2, write",
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("missing policy type"));
+        assert_eq!(
+            e.get_policy(),
+            vec![
+                vec!["alice".to_owned(), "data1".to_owned(), "read".to_owned()],
+                vec![
+                    "admin".to_owned(),
+                    "data2".to_owned(),
+                    "write".to_owned()
+                ],
+            ]
+        );
+        assert!(e.enforce(("bob", "data2", "write")).unwrap());
+        assert!(!e.enforce(("carol", "data3", "read")).unwrap());
+
+        let filter = Filter {
+            p: vec!["carol"],
+            g: vec![],
+        };
+        assert!(e.load_filtered_policy(filter).await.is_err());
+        assert!(e.enforce(("alice", "data1", "read")).unwrap());
+
+        assert!(Enforcer::new(
+            "examples/rbac_model.conf",
+            StringAdapter::new(" , bob, data2, write"),
+        )
+        .await
+        .is_err());
     }
 }

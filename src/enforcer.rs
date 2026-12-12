@@ -726,6 +726,36 @@ impl Enforcer {
     }
 }
 
+type SavedPolicies = Vec<(String, String, LinkedHashSet<Vec<String>>)>;
+
+fn take_policies(model: &mut dyn Model) -> SavedPolicies {
+    let mut saved = Vec::new();
+    for sec in ["p", "g"] {
+        if let Some(ast_map) = model.get_mut_model().get_mut(sec) {
+            for (ptype, ast) in ast_map.iter_mut() {
+                saved.push((
+                    sec.to_owned(),
+                    ptype.clone(),
+                    std::mem::take(&mut ast.policy),
+                ));
+            }
+        }
+    }
+    saved
+}
+
+fn restore_policies(model: &mut dyn Model, saved: SavedPolicies) {
+    for (sec, ptype, policy) in saved {
+        if let Some(ast) = model
+            .get_mut_model()
+            .get_mut(&sec)
+            .and_then(|ast_map| ast_map.get_mut(&ptype))
+        {
+            ast.policy = policy;
+        }
+    }
+}
+
 #[async_trait]
 impl CoreApi for Enforcer {
     #[allow(clippy::box_default)]
@@ -1101,8 +1131,12 @@ impl CoreApi for Enforcer {
 
     async fn load_policy(&mut self) -> Result<()> {
         self.matcher_index.reset();
+        let saved = take_policies(&mut *self.model);
         self.model.clear_policy();
-        self.adapter.load_policy(&mut *self.model).await?;
+        if let Err(e) = self.adapter.load_policy(&mut *self.model).await {
+            restore_policies(&mut *self.model, saved);
+            return Err(e);
+        }
         self.sort_policies();
 
         if self.auto_build_role_links {
@@ -1114,10 +1148,14 @@ impl CoreApi for Enforcer {
 
     async fn load_filtered_policy<'a>(&mut self, f: Filter<'a>) -> Result<()> {
         self.matcher_index.reset();
+        let saved = take_policies(&mut *self.model);
         self.model.clear_policy();
-        self.adapter
-            .load_filtered_policy(&mut *self.model, f)
-            .await?;
+        if let Err(e) =
+            self.adapter.load_filtered_policy(&mut *self.model, f).await
+        {
+            restore_policies(&mut *self.model, saved);
+            return Err(e);
+        }
         self.sort_policies();
 
         if self.auto_build_role_links {
@@ -1875,6 +1913,61 @@ g, alice, admin
         assert!(!e.enforce(("alice", "domain1", "data2", "write")).unwrap());
         assert!(!e.enforce(("bob", "domain2", "data2", "read")).unwrap());
         assert!(!e.enforce(("bob", "domain2", "data2", "write")).unwrap());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
+    async fn test_file_adapter_rejects_missing_policy_type() {
+        let path = std::env::temp_dir()
+            .join(format!("casbin_missing_ptype_{}.csv", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&path, "p, alice, data1, read\n").unwrap();
+
+        let mut e = Enforcer::new(
+            "examples/basic_model.conf",
+            FileAdapter::new(path.clone()),
+        )
+        .await
+        .unwrap();
+        std::fs::write(&path, "p, carol, data3, read\n, bob, data2, write\n")
+            .unwrap();
+        let reloaded = e.load_policy().await;
+        let filtered = e
+            .load_filtered_policy(Filter {
+                p: vec!["carol"],
+                g: vec![],
+            })
+            .await;
+        let created = Enforcer::new(
+            "examples/basic_model.conf",
+            FileAdapter::new(path.clone()),
+        )
+        .await;
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(reloaded
+            .unwrap_err()
+            .to_string()
+            .contains("missing policy type"));
+        assert!(filtered.is_err());
+        assert!(created.is_err());
+        assert_eq!(
+            e.get_policy(),
+            vec![vec![
+                "alice".to_owned(),
+                "data1".to_owned(),
+                "read".to_owned()
+            ]]
+        );
+        assert!(e.enforce(("alice", "data1", "read")).unwrap());
     }
 
     #[cfg(not(target_arch = "wasm32"))]

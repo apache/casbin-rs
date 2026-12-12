@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::{
-    adapter::{policy_line, Adapter, Filter},
+    adapter::{missing_policy_type, policy_line, Adapter, Filter},
     error::{AdapterError, ModelError},
     model::Model,
     util::parse_csv_line,
@@ -45,9 +45,9 @@ pub struct FileAdapter<P> {
     is_filtered: bool,
 }
 
-type LoadPolicyFileHandler = fn(String, &mut dyn Model);
+type LoadPolicyFileHandler = fn(String, &mut dyn Model) -> Result<()>;
 type LoadFilteredPolicyFileHandler<'a> =
-    fn(String, &mut dyn Model, f: &Filter<'a>) -> bool;
+    fn(String, &mut dyn Model, f: &Filter<'a>) -> Result<bool>;
 
 impl<P> FileAdapter<P>
 where
@@ -76,12 +76,12 @@ where
         let mut lines = ioBufReader::new(f).lines();
         #[cfg(feature = "runtime-async-std")]
         while let Some(line) = lines.next().await {
-            handler(line?, m)
+            handler(line?, m)?;
         }
 
         #[cfg(feature = "runtime-tokio")]
         while let Some(line) = lines.next_line().await? {
-            handler(line, m)
+            handler(line, m)?;
         }
 
         Ok(())
@@ -99,14 +99,14 @@ where
         let mut is_filtered = false;
         #[cfg(feature = "runtime-async-std")]
         while let Some(line) = lines.next().await {
-            if handler(line?, m, &filter) {
+            if handler(line?, m, &filter)? {
                 is_filtered = true;
             }
         }
 
         #[cfg(feature = "runtime-tokio")]
         while let Some(line) = lines.next_line().await? {
-            if handler(line, m, &filter) {
+            if handler(line, m, &filter)? {
                 is_filtered = true;
             }
         }
@@ -243,17 +243,20 @@ where
     }
 }
 
-fn load_policy_line(line: String, m: &mut dyn Model) {
+fn load_policy_line(line: String, m: &mut dyn Model) -> Result<()> {
     let line = match line.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_owned(),
         None => line,
     };
     if line.is_empty() || line.starts_with('#') {
-        return;
+        return Ok(());
     }
 
-    if let Some(tokens) = parse_csv_line(line) {
+    if let Some(tokens) = parse_csv_line(&line) {
         let key = &tokens[0];
+        if key.is_empty() {
+            return Err(missing_policy_type(&line));
+        }
 
         if let Some(ref sec) = key.chars().next().map(|x| x.to_string()) {
             if let Some(ast_map) = m.get_mut_model().get_mut(sec) {
@@ -263,23 +266,28 @@ fn load_policy_line(line: String, m: &mut dyn Model) {
             }
         }
     }
+
+    Ok(())
 }
 
 fn load_filtered_policy_line(
     line: String,
     m: &mut dyn Model,
     f: &Filter<'_>,
-) -> bool {
+) -> Result<bool> {
     let line = match line.strip_prefix('\u{feff}') {
         Some(rest) => rest.to_owned(),
         None => line,
     };
     if line.is_empty() || line.starts_with('#') {
-        return false;
+        return Ok(false);
     }
 
-    if let Some(tokens) = parse_csv_line(line) {
+    if let Some(tokens) = parse_csv_line(&line) {
         let key = &tokens[0];
+        if key.is_empty() {
+            return Err(missing_policy_type(&line));
+        }
 
         let mut is_filtered = false;
         if let Some(ref sec) = key.chars().next().map(|x| x.to_string()) {
@@ -310,8 +318,8 @@ fn load_filtered_policy_line(
             }
         }
 
-        is_filtered
+        Ok(is_filtered)
     } else {
-        false
+        Ok(false)
     }
 }
