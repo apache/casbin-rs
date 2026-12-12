@@ -81,6 +81,8 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) type ExplainedRules = Option<Vec<Vec<String>>>;
+
 type Subject = (String, String);
 
 fn visit_subjects<'a>(
@@ -259,7 +261,7 @@ impl Enforcer {
     pub(crate) fn private_enforce(
         &self,
         rvals: &[Dynamic],
-    ) -> Result<(bool, Option<Vec<usize>>)> {
+    ) -> Result<(bool, ExplainedRules)> {
         if !self.enabled {
             return Ok((true, None));
         }
@@ -328,17 +330,13 @@ impl Enforcer {
         if let Some(Candidates { rules, positions }) =
             self.matcher_index_candidates("m", &m_source, r_ast, p_ast, rvals)
         {
-            let (authorized, indices) = self.eval_policies(
+            return self.eval_policies(
                 &mut scope,
                 p_ast,
                 &e_ast.value,
                 m_ast_compiled,
                 positions.iter().map(|&i| &rules[i]),
-            )?;
-            return Ok((
-                authorized,
-                indices.map(|x| x.into_iter().map(|i| positions[i]).collect()),
-            ));
+            );
         }
 
         self.eval_policies(
@@ -354,7 +352,7 @@ impl Enforcer {
         &self,
         ctx: EnforceContext,
         rvals: &[Dynamic],
-    ) -> Result<(bool, Option<Vec<usize>>)> {
+    ) -> Result<(bool, ExplainedRules)> {
         if !self.enabled {
             return Ok((true, None));
         }
@@ -452,17 +450,13 @@ impl Enforcer {
                 rvals,
             )
         {
-            let (authorized, indices) = self.eval_policies(
+            return self.eval_policies(
                 &mut scope,
                 p_ast,
                 &e_ast.value,
                 m_ast_compiled,
                 positions.iter().map(|&i| &rules[i]),
-            )?;
-            return Ok((
-                authorized,
-                indices.map(|x| x.into_iter().map(|i| positions[i]).collect()),
-            ));
+            );
         }
 
         self.eval_policies(
@@ -511,7 +505,7 @@ impl Enforcer {
         effect: &str,
         matcher: &AST,
         policies: impl ExactSizeIterator<Item = &'a Vec<String>>,
-    ) -> Result<(bool, Option<Vec<usize>>)> {
+    ) -> Result<(bool, ExplainedRules)> {
         let scope_len = scope.len();
         let eft_token = format!("{}_eft", p_ast.key);
         let eft_index = p_ast.tokens.iter().position(|x| x == &eft_token);
@@ -522,7 +516,11 @@ impl Enforcer {
             eft_stream.push_effect(EffectKind::Indeterminate);
         }
 
+        #[cfg(feature = "explain")]
+        let mut evaluated = Vec::new();
         for pvals in policies {
+            #[cfg(feature = "explain")]
+            evaluated.push(pvals);
             scope.rewind(scope_len);
 
             if p_ast.tokens.len() != pvals.len() {
@@ -561,7 +559,12 @@ impl Enforcer {
         Ok((eft_stream.next(), {
             #[cfg(feature = "explain")]
             {
-                eft_stream.explain()
+                eft_stream.explain().map(|indices| {
+                    indices
+                        .into_iter()
+                        .filter_map(|i| evaluated.get(i).map(|x| (*x).clone()))
+                        .collect()
+                })
             }
             #[cfg(not(feature = "explain"))]
             {
@@ -986,7 +989,7 @@ impl CoreApi for Enforcer {
     fn enforce<ARGS: EnforceArgs>(&self, rvals: ARGS) -> Result<bool> {
         let rvals = rvals.try_into_vec()?;
         #[allow(unused_variables)]
-        let (authorized, indices) = self.private_enforce(&rvals)?;
+        let (authorized, rules) = self.private_enforce(&rvals)?;
 
         #[cfg(feature = "logging")]
         {
@@ -997,16 +1000,9 @@ impl CoreApi for Enforcer {
             );
 
             #[cfg(feature = "explain")]
-            if let Some(indices) = indices {
-                let all_rules = get_or_err!(self, "p", ModelError::P, "policy")
-                    .get_policy();
-
-                let rules: Vec<String> = indices
-                    .into_iter()
-                    .filter_map(|y| {
-                        all_rules.iter().nth(y).map(|x| x.join(", "))
-                    })
-                    .collect();
+            if let Some(rules) = rules {
+                let rules: Vec<String> =
+                    rules.iter().map(|x| x.join(", ")).collect();
 
                 self.logger.print_explain_log(rules);
             }
@@ -1053,7 +1049,7 @@ impl CoreApi for Enforcer {
     ) -> Result<bool> {
         let rvals = rvals.try_into_vec()?;
         #[allow(unused_variables)]
-        let (authorized, indices) =
+        let (authorized, rules) =
             self.private_enforce_with_context(ctx, &rvals)?;
 
         #[cfg(feature = "logging")]
@@ -1065,16 +1061,9 @@ impl CoreApi for Enforcer {
             );
 
             #[cfg(feature = "explain")]
-            if let Some(indices) = indices {
-                let all_rules = get_or_err!(self, "p", ModelError::P, "policy")
-                    .get_policy();
-
-                let rules: Vec<String> = indices
-                    .into_iter()
-                    .filter_map(|y| {
-                        all_rules.iter().nth(y).map(|x| x.join(", "))
-                    })
-                    .collect();
+            if let Some(rules) = rules {
+                let rules: Vec<String> =
+                    rules.iter().map(|x| x.join(", ")).collect();
 
                 self.logger.print_explain_log(rules);
             }
@@ -1094,20 +1083,9 @@ impl CoreApi for Enforcer {
     ) -> Result<(bool, Vec<Vec<String>>)> {
         let rvals = rvals.try_into_vec()?;
         #[allow(unused_variables)]
-        let (authorized, indices) = self.private_enforce(&rvals)?;
+        let (authorized, rules) = self.private_enforce(&rvals)?;
 
-        let rules = match indices {
-            Some(indices) => {
-                let all_rules = get_or_err!(self, "p", ModelError::P, "policy")
-                    .get_policy();
-
-                indices
-                    .into_iter()
-                    .filter_map(|y| all_rules.iter().nth(y).cloned())
-                    .collect::<Vec<_>>()
-            }
-            None => vec![],
-        };
+        let rules = rules.unwrap_or_default();
 
         Ok((authorized, rules))
     }
@@ -2832,5 +2810,87 @@ g, b, a
                 ("alice", "data2", "read")
             )
             .unwrap());
+    }
+
+    #[cfg(feature = "explain")]
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
+    async fn test_enforce_ex_returns_every_matched_rule() {
+        let m = DefaultModel::from_str(
+            r#"
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act, eft
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = some(where (p.eft == allow)) && !some(where (p.eft == deny))
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"#,
+        )
+        .await
+        .unwrap();
+        let mut policy = String::new();
+        for i in 0..30 {
+            policy.push_str(&format!("p, u{}, data{}, read, allow\n", i, i));
+            if i == 15 {
+                policy.push_str("p, r2, data1, read, allow\n");
+            }
+        }
+        policy.push_str(
+            "p, alice, data1, read, allow\np, r1, data1, read, allow\n\
+             p, bob, data1, read, allow\np, r1, data2, read, deny\n\
+             p, alice, data2, read, allow\ng, alice, r1\ng, alice, r2\n",
+        );
+        let mut e =
+            Enforcer::new(m, StringAdapter::new(&policy)).await.unwrap();
+        let rule = |x: &str| -> Vec<String> {
+            x.split(", ").map(String::from).collect()
+        };
+
+        for disabled in [false, true] {
+            e.matcher_index.disabled = disabled;
+            e.matcher_index
+                .hits
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                e.enforce_ex(("alice", "data1", "read")).unwrap(),
+                (
+                    true,
+                    vec![
+                        rule("r2, data1, read, allow"),
+                        rule("alice, data1, read, allow"),
+                        rule("r1, data1, read, allow"),
+                    ]
+                )
+            );
+            assert_eq!(
+                e.enforce_ex(("alice", "data2", "read")).unwrap(),
+                (false, vec![rule("r1, data2, read, deny")])
+            );
+            assert_eq!(
+                e.enforce_ex(("carol", "data1", "read")).unwrap(),
+                (false, vec![])
+            );
+            assert_eq!(
+                e.matcher_index
+                    .hits
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0,
+                !disabled
+            );
+        }
     }
 }

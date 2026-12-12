@@ -25,6 +25,7 @@ use crate::{
     emitter::{clear_cache, Event, EventData, EventEmitter},
     enforcer::EnforceContext,
     enforcer::Enforcer,
+    enforcer::ExplainedRules,
     model::{Model, OperatorFunction},
     rbac::RoleManager,
     Result,
@@ -38,9 +39,6 @@ use crate::watcher::Watcher;
 
 #[cfg(feature = "logging")]
 use crate::logger::Logger;
-
-#[cfg(feature = "explain")]
-use crate::{error::ModelError, get_or_err};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -131,32 +129,32 @@ impl CachedEnforcer {
     fn cached_enforce(
         &self,
         cache_key: Option<String>,
-        enforce: impl FnOnce() -> Result<(bool, Option<Vec<usize>>)>,
-    ) -> Result<(bool, bool, Option<Vec<usize>>)> {
+        enforce: impl FnOnce() -> Result<(bool, ExplainedRules)>,
+    ) -> Result<(bool, bool, ExplainedRules)> {
         let cache_key = match cache_key {
             Some(cache_key) => cache_key,
             None => {
-                let (authorized, indices) = enforce()?;
-                return Ok((authorized, false, indices));
+                let (authorized, rules) = enforce()?;
+                return Ok((authorized, false, rules));
             }
         };
 
         Ok(if let Some(authorized) = self.cache.get(&cache_key) {
             (authorized, true, None)
         } else {
-            let (authorized, indices) = enforce()?;
+            let (authorized, rules) = enforce()?;
             self.cache.set(cache_key, authorized);
-            (authorized, false, indices)
+            (authorized, false, rules)
         })
     }
 
     pub(crate) fn private_enforce(
         &self,
         rvals: &[Dynamic],
-    ) -> Result<(bool, bool, Option<Vec<usize>>)> {
+    ) -> Result<(bool, bool, ExplainedRules)> {
         if !self.enforcer.is_enabled() {
-            let (authorized, indices) = self.enforcer.private_enforce(rvals)?;
-            return Ok((authorized, false, indices));
+            let (authorized, rules) = self.enforcer.private_enforce(rvals)?;
+            return Ok((authorized, false, rules));
         }
 
         self.cached_enforce(cache_key("", rvals), || {
@@ -168,11 +166,11 @@ impl CachedEnforcer {
         &self,
         ctx: EnforceContext,
         rvals: &[Dynamic],
-    ) -> Result<(bool, bool, Option<Vec<usize>>)> {
+    ) -> Result<(bool, bool, ExplainedRules)> {
         if !self.enforcer.is_enabled() {
-            let (authorized, indices) =
+            let (authorized, rules) =
                 self.enforcer.private_enforce_with_context(ctx, rvals)?;
-            return Ok((authorized, false, indices));
+            return Ok((authorized, false, rules));
         }
 
         self.cached_enforce(cache_key(&ctx.get_cache_key(), rvals), || {
@@ -327,7 +325,7 @@ impl CoreApi for CachedEnforcer {
     fn enforce<ARGS: EnforceArgs>(&self, rvals: ARGS) -> Result<bool> {
         let rvals = rvals.try_into_vec()?;
         #[allow(unused_variables)]
-        let (authorized, cached, indices) = self.private_enforce(&rvals)?;
+        let (authorized, cached, rules) = self.private_enforce(&rvals)?;
 
         #[cfg(feature = "logging")]
         {
@@ -338,16 +336,9 @@ impl CoreApi for CachedEnforcer {
             );
 
             #[cfg(feature = "explain")]
-            if let Some(indices) = indices {
-                let all_rules = get_or_err!(self, "p", ModelError::P, "policy")
-                    .get_policy();
-
-                let rules: Vec<String> = indices
-                    .into_iter()
-                    .filter_map(|y| {
-                        all_rules.iter().nth(y).map(|x| x.join(", "))
-                    })
-                    .collect();
+            if let Some(rules) = rules {
+                let rules: Vec<String> =
+                    rules.iter().map(|x| x.join(", ")).collect();
 
                 self.enforcer.get_logger().print_explain_log(rules);
             }
@@ -363,7 +354,7 @@ impl CoreApi for CachedEnforcer {
     ) -> Result<bool> {
         let rvals = rvals.try_into_vec()?;
         #[allow(unused_variables)]
-        let (authorized, cached, indices) =
+        let (authorized, cached, rules) =
             self.private_enforce_with_context(ctx, &rvals)?;
 
         #[cfg(feature = "logging")]
@@ -375,16 +366,9 @@ impl CoreApi for CachedEnforcer {
             );
 
             #[cfg(feature = "explain")]
-            if let Some(indices) = indices {
-                let all_rules = get_or_err!(self, "p", ModelError::P, "policy")
-                    .get_policy();
-
-                let rules: Vec<String> = indices
-                    .into_iter()
-                    .filter_map(|y| {
-                        all_rules.iter().nth(y).map(|x| x.join(", "))
-                    })
-                    .collect();
+            if let Some(rules) = rules {
+                let rules: Vec<String> =
+                    rules.iter().map(|x| x.join(", ")).collect();
 
                 self.enforcer.get_logger().print_explain_log(rules);
             }
@@ -405,20 +389,9 @@ impl CoreApi for CachedEnforcer {
     ) -> Result<(bool, Vec<Vec<String>>)> {
         let rvals = rvals.try_into_vec()?;
         #[allow(unused_variables)]
-        let (authorized, cached, indices) = self.private_enforce(&rvals)?;
+        let (authorized, cached, rules) = self.private_enforce(&rvals)?;
 
-        let rules = match indices {
-            Some(indices) => {
-                let all_rules = get_or_err!(self, "p", ModelError::P, "policy")
-                    .get_policy();
-
-                indices
-                    .into_iter()
-                    .filter_map(|y| all_rules.iter().nth(y).cloned())
-                    .collect::<Vec<_>>()
-            }
-            None => vec![],
-        };
+        let rules = rules.unwrap_or_default();
         Ok((authorized, rules))
     }
 
