@@ -21,6 +21,7 @@ use crate::{
     cached_api::CachedApi,
     convert::{EnforceArgs, TryIntoAdapter, TryIntoModel},
     core_api::CoreApi,
+    detector::Detector,
     effector::Effector,
     emitter::{clear_cache, Event, EventData, EventEmitter},
     enforcer::EnforceContext,
@@ -320,6 +321,21 @@ impl CoreApi for CachedEnforcer {
     fn set_effector(&mut self, e: Box<dyn Effector>) {
         self.enforcer.set_effector(e);
         self.invalidate_cache();
+    }
+
+    #[inline]
+    fn set_detector(&mut self, d: Box<dyn Detector>) {
+        self.enforcer.set_detector(d);
+    }
+
+    #[inline]
+    fn set_detectors(&mut self, ds: Vec<Box<dyn Detector>>) {
+        self.enforcer.set_detectors(ds);
+    }
+
+    #[inline]
+    fn run_detections(&self) -> Result<()> {
+        self.enforcer.run_detections()
     }
 
     fn enforce<ARGS: EnforceArgs>(&self, rvals: ARGS) -> Result<bool> {

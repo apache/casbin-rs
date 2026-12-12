@@ -16,9 +16,9 @@
 // under the License.
 
 use crate::{
-    enforcer::EnforceContext, model::OperatorFunction, Adapter, Effector,
-    EnforceArgs, Event, EventEmitter, Filter, Model, Result, RoleManager,
-    TryIntoAdapter, TryIntoModel,
+    enforcer::EnforceContext, model::OperatorFunction, Adapter, Detector,
+    Effector, EnforceArgs, Event, EventEmitter, Filter, Model, Result,
+    RoleManager, TryIntoAdapter, TryIntoModel,
 };
 
 #[cfg(feature = "watcher")]
@@ -85,6 +85,9 @@ pub trait CoreApi: Send + Sync {
     where
         Self: Sized;
     fn set_effector(&mut self, e: Box<dyn Effector>);
+    fn set_detector(&mut self, d: Box<dyn Detector>);
+    fn set_detectors(&mut self, ds: Vec<Box<dyn Detector>>);
+    fn run_detections(&self) -> Result<()>;
     fn enforce<ARGS: EnforceArgs>(&self, rvals: ARGS) -> Result<bool>
     where
         Self: Sized;

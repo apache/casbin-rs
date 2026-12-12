@@ -46,4 +46,12 @@ pub trait RoleManager: Send + Sync {
     ) -> Option<Vec<String>> {
         None
     }
+    /// Calls f with every link added by add_link, as (name1, name2, domain),
+    /// and returns true, or returns false when the links cannot be listed.
+    fn range_links(
+        &self,
+        _f: &mut dyn FnMut(&str, &str, Option<&str>),
+    ) -> bool {
+        false
+    }
 }

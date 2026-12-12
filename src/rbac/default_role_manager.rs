@@ -396,6 +396,16 @@ impl RoleManager for DefaultRoleManager {
         self.cache.clear();
     }
 
+    fn range_links(&self, f: &mut dyn FnMut(&str, &str, Option<&str>)) -> bool {
+        for (domain, links) in &self.explicit_links {
+            let domain = Some(domain.as_str()).filter(|x| *x != DEFAULT_DOMAIN);
+            for (name1, name2) in links {
+                f(name1, name2, domain);
+            }
+        }
+        true
+    }
+
     fn add_link(&mut self, name1: &str, name2: &str, domain: Option<&str>) {
         if name1 == name2 {
             return;

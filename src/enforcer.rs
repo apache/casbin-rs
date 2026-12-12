@@ -19,6 +19,7 @@ use crate::{
     adapter::{Adapter, Filter},
     convert::{EnforceArgs, TryIntoAdapter, TryIntoModel},
     core_api::CoreApi,
+    detector::{DefaultDetector, Detector},
     effector::{DefaultEffector, EffectKind, Effector},
     emitter::{Event, EventData, EventEmitter},
     error::{ModelError, PolicyError, RequestError},
@@ -88,18 +89,15 @@ type Subject = (String, String);
 fn visit_subjects<'a>(
     root: &'a Subject,
     children: &'a HashMap<Subject, Vec<Subject>>,
-    done: &mut HashSet<&'a Subject>,
     back_edges: &mut HashSet<(&'a Subject, &'a Subject)>,
-    cycle: &mut Option<Vec<String>>,
 ) -> Vec<&'a Subject> {
     let mut order = Vec::new();
-    let mut path = vec![root];
+    let mut done = HashSet::new();
     let mut on_path = HashSet::from([root]);
     let mut stack = vec![(root, 0)];
     while let Some((node, i)) = stack.pop() {
         let next = children.get(node).and_then(|nodes| nodes.get(i));
         let Some(child) = next else {
-            path.pop();
             on_path.remove(node);
             done.insert(node);
             order.push(node);
@@ -108,16 +106,7 @@ fn visit_subjects<'a>(
         stack.push((node, i + 1));
         if on_path.contains(child) {
             back_edges.insert((node, child));
-            if cycle.is_none() {
-                let start = path.iter().position(|x| *x == child).unwrap_or(0);
-                let mut names: Vec<String> =
-                    path[start..].iter().map(|x| x.1.clone()).collect();
-                names.push(child.1.clone());
-                names.reverse();
-                *cycle = Some(names);
-            }
         } else if !done.contains(child) {
-            path.push(child);
             on_path.insert(child);
             stack.push((child, 0));
         }
@@ -127,7 +116,7 @@ fn visit_subjects<'a>(
 
 fn subject_hierarchy(
     policies: &LinkedHashSet<Vec<String>>,
-) -> (HashMap<Subject, usize>, Option<Vec<String>>) {
+) -> HashMap<Subject, usize> {
     let mut children: HashMap<Subject, Vec<Subject>> = HashMap::new();
     let mut parents = Vec::new();
     for rule in policies.iter().filter(|rule| rule.len() >= 2) {
@@ -148,16 +137,9 @@ fn subject_hierarchy(
     roots.reverse();
 
     let mut levels = HashMap::new();
-    let mut cycle = None;
     for root in roots {
         let mut back_edges = HashSet::new();
-        let order = visit_subjects(
-            root,
-            &children,
-            &mut HashSet::new(),
-            &mut back_edges,
-            &mut cycle,
-        );
+        let order = visit_subjects(root, &children, &mut back_edges);
         let mut depths = HashMap::from([(root, 0)]);
         for node in order.into_iter().rev() {
             let level = depths[node];
@@ -174,21 +156,7 @@ fn subject_hierarchy(
     for node in nested {
         levels.entry(node.clone()).or_insert(1);
     }
-    if cycle.is_none() {
-        let mut done = HashSet::new();
-        for node in &parents {
-            if !done.contains(node) {
-                visit_subjects(
-                    node,
-                    &children,
-                    &mut done,
-                    &mut HashSet::new(),
-                    &mut cycle,
-                );
-            }
-        }
-    }
-    (levels, cycle)
+    levels
 }
 
 type EventCallback = fn(&mut Enforcer, EventData);
@@ -200,6 +168,7 @@ pub struct Enforcer {
     fm: FunctionMap,
     eft: Box<dyn Effector>,
     default_effector: bool,
+    detectors: Vec<Box<dyn Detector>>,
     rm_map: HashMap<String, Arc<RwLock<dyn RoleManager>>>,
     pub(crate) matcher_index: MatcherIndex,
     enabled: bool,
@@ -680,7 +649,7 @@ impl Enforcer {
         });
     }
 
-    fn sort_policies(&mut self) -> Option<Vec<String>> {
+    fn sort_policies(&mut self) {
         let model = self.model.get_mut_model();
         let effects: HashMap<String, String> = model
             .get("e")
@@ -702,10 +671,6 @@ impl Enforcer {
             .filter(|asts| asts.keys().any(|k| uses_subject_priority(k)))
             .and_then(|_| model.get("g").and_then(|asts| asts.get("g")))
             .map(|ast| subject_hierarchy(&ast.policy));
-        let (hierarchy, cycle) = match hierarchy {
-            Some((levels, cycle)) => (Some(levels), cycle),
-            None => (None, None),
-        };
 
         if let Some(asts) = model.get_mut("p") {
             for (ptype, ast) in asts.iter_mut() {
@@ -747,7 +712,6 @@ impl Enforcer {
                 ast.policy = policies.into_iter().collect();
             }
         }
-        cycle
     }
 
     pub(crate) fn register_g_functions(&mut self) -> Result<()> {
@@ -789,6 +753,7 @@ impl CoreApi for Enforcer {
             fm,
             eft,
             default_effector: true,
+            detectors: vec![Box::new(DefaultDetector)],
             rm_map: HashMap::new(),
             matcher_index: MatcherIndex::default(),
             enabled: true,
@@ -961,6 +926,34 @@ impl CoreApi for Enforcer {
         self.default_effector = false;
     }
 
+    fn set_detector(&mut self, d: Box<dyn Detector>) {
+        self.detectors = vec![d];
+    }
+
+    fn set_detectors(&mut self, ds: Vec<Box<dyn Detector>>) {
+        self.detectors = ds;
+    }
+
+    /// Runs every detector on the role managers of the role definitions
+    /// without domains, and returns the first error found.
+    fn run_detections(&self) -> Result<()> {
+        let Some(asts) = self.model.get_model().get("g") else {
+            return Ok(());
+        };
+        for (ptype, ast) in asts {
+            if ast.role_token_count() > 2 {
+                continue;
+            }
+            if let Some(rm) = self.rm_map.get(ptype) {
+                let rm = rm.read();
+                for d in &self.detectors {
+                    d.check(&*rm)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Enforce decides whether a "subject" can access a "object" with the operation "action",
     /// input parameters are usually: (sub, obj, act).
     ///
@@ -1110,20 +1103,13 @@ impl CoreApi for Enforcer {
         self.matcher_index.reset();
         self.model.clear_policy();
         self.adapter.load_policy(&mut *self.model).await?;
-        let cycle = self.sort_policies();
+        self.sort_policies();
 
         if self.auto_build_role_links {
             self.build_role_links()?;
         }
 
-        match cycle {
-            Some(cycle) => Err(ModelError::Other(format!(
-                "cycle detected: {}",
-                cycle.join(" -> ")
-            ))
-            .into()),
-            None => Ok(()),
-        }
+        self.run_detections()
     }
 
     async fn load_filtered_policy<'a>(&mut self, f: Filter<'a>) -> Result<()> {
@@ -1132,20 +1118,13 @@ impl CoreApi for Enforcer {
         self.adapter
             .load_filtered_policy(&mut *self.model, f)
             .await?;
-        let cycle = self.sort_policies();
+        self.sort_policies();
 
         if self.auto_build_role_links {
             self.build_role_links()?;
         }
 
-        match cycle {
-            Some(cycle) => Err(ModelError::Other(format!(
-                "cycle detected: {}",
-                cycle.join(" -> ")
-            ))
-            .into()),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     #[inline]
@@ -2772,6 +2751,10 @@ g, b, a
         assert!(err.to_string().contains("cycle detected: "));
         assert!(e.enforce(("a", "data1", "read")).unwrap());
         assert!(e.enforce(("b", "data1", "read")).is_ok());
+
+        e.set_detectors(vec![]);
+        e.load_policy().await.unwrap();
+        assert!(e.enforce(("a", "data1", "read")).unwrap());
     }
 
     #[cfg_attr(
@@ -2892,5 +2875,130 @@ m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
                 !disabled
             );
         }
+    }
+
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
+    async fn test_default_detector_rejects_cyclic_roles() {
+        let err = Enforcer::new(
+            "examples/rbac_model.conf",
+            "examples/rbac_with_cycle_policy.csv",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains(
+            "cycle detected: alice -> data2_admin -> super_admin -> alice"
+        ));
+
+        let mut e = Enforcer::new(
+            "examples/rbac_model.conf",
+            "examples/rbac_policy.csv",
+        )
+        .await
+        .unwrap();
+        e.run_detections().unwrap();
+
+        let err = e
+            .set_adapter("examples/rbac_with_cycle_policy.csv")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cycle detected"));
+        assert!(e.has_grouping_policy(vec![
+            "super_admin".to_owned(),
+            "alice".to_owned()
+        ]));
+        assert!(e.enforce(("alice", "data2", "write")).unwrap());
+        assert!(e.run_detections().is_err());
+
+        let filter = Filter {
+            p: vec![],
+            g: vec![],
+        };
+        e.load_filtered_policy(filter).await.unwrap();
+        assert!(e.has_grouping_policy(vec![
+            "super_admin".to_owned(),
+            "alice".to_owned()
+        ]));
+    }
+
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
+    async fn test_run_detections_after_adding_a_cycle() {
+        let mut e = Enforcer::new(
+            "examples/rbac_model.conf",
+            "examples/rbac_policy.csv",
+        )
+        .await
+        .unwrap();
+        e.add_grouping_policy(vec![
+            "data2_admin".to_owned(),
+            "alice".to_owned(),
+        ])
+        .await
+        .unwrap();
+        let err = e.run_detections().unwrap_err();
+        assert!(err.to_string().contains("cycle detected"));
+
+        let mut e = Enforcer::new(
+            "examples/rbac_with_domains_model.conf",
+            StringAdapter::new(
+                "g, alice, admin, domain1
+g, admin, alice, domain1
+",
+            ),
+        )
+        .await
+        .unwrap();
+        e.run_detections().unwrap();
+        e.load_policy().await.unwrap();
+    }
+
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
+    async fn test_set_detectors() {
+        struct DenyAll;
+        impl crate::Detector for DenyAll {
+            fn check(&self, _: &dyn RoleManager) -> Result<()> {
+                Err(ModelError::Other("denied".to_owned()).into())
+            }
+        }
+
+        let mut e = Enforcer::new("examples/rbac_model.conf", NullAdapter)
+            .await
+            .unwrap();
+        e.set_detectors(vec![]);
+        e.set_adapter("examples/rbac_with_cycle_policy.csv")
+            .await
+            .unwrap();
+
+        e.set_detector(Box::new(DenyAll));
+        let err = e.load_policy().await.unwrap_err();
+        assert!(err.to_string().contains("denied"));
+
+        e.set_detectors(vec![
+            Box::new(crate::DefaultDetector),
+            Box::new(DenyAll),
+        ]);
+        let err = e.run_detections().unwrap_err();
+        assert!(err.to_string().contains("cycle detected"));
     }
 }

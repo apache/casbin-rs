@@ -30,6 +30,7 @@ mod cached_enforcer;
 mod config;
 mod convert;
 mod core_api;
+mod detector;
 mod effector;
 mod emitter;
 mod enforcer;
@@ -62,6 +63,7 @@ pub use cached_api::CachedApi;
 pub use cached_enforcer::CachedEnforcer;
 pub use convert::{EnforceArgs, TryIntoAdapter, TryIntoModel};
 pub use core_api::{CoreApi, IEnforcer};
+pub use detector::{DefaultDetector, Detector};
 pub use effector::{
     DefaultEffectStream, DefaultEffector, EffectKind, Effector, EffectorStream,
 };
