@@ -77,15 +77,56 @@ static CASBIN_PACKAGE: Lazy<CasbinPackage> = Lazy::new(CasbinPackage::new);
 use std::{
     borrow::Cow,
     cmp::{max, Reverse},
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::Arc,
 };
 
+type Subject = (String, String);
+
+fn visit_subjects<'a>(
+    root: &'a Subject,
+    children: &'a HashMap<Subject, Vec<Subject>>,
+    done: &mut HashSet<&'a Subject>,
+    back_edges: &mut HashSet<(&'a Subject, &'a Subject)>,
+    cycle: &mut Option<Vec<String>>,
+) -> Vec<&'a Subject> {
+    let mut order = Vec::new();
+    let mut path = vec![root];
+    let mut on_path = HashSet::from([root]);
+    let mut stack = vec![(root, 0)];
+    while let Some((node, i)) = stack.pop() {
+        let next = children.get(node).and_then(|nodes| nodes.get(i));
+        let Some(child) = next else {
+            path.pop();
+            on_path.remove(node);
+            done.insert(node);
+            order.push(node);
+            continue;
+        };
+        stack.push((node, i + 1));
+        if on_path.contains(child) {
+            back_edges.insert((node, child));
+            if cycle.is_none() {
+                let start = path.iter().position(|x| *x == child).unwrap_or(0);
+                let mut names: Vec<String> =
+                    path[start..].iter().map(|x| x.1.clone()).collect();
+                names.push(child.1.clone());
+                names.reverse();
+                *cycle = Some(names);
+            }
+        } else if !done.contains(child) {
+            path.push(child);
+            on_path.insert(child);
+            stack.push((child, 0));
+        }
+    }
+    order
+}
+
 fn subject_hierarchy(
     policies: &LinkedHashSet<Vec<String>>,
-) -> HashMap<(String, String), usize> {
-    let mut children: HashMap<(String, String), Vec<(String, String)>> =
-        HashMap::new();
+) -> (HashMap<Subject, usize>, Option<Vec<String>>) {
+    let mut children: HashMap<Subject, Vec<Subject>> = HashMap::new();
     let mut parents = Vec::new();
     for rule in policies.iter().filter(|rule| rule.len() >= 2) {
         let domain = rule.get(2).cloned().unwrap_or_default();
@@ -96,19 +137,56 @@ fn subject_hierarchy(
     }
 
     let nested: HashSet<_> = children.values().flatten().collect();
+    let mut seen = HashSet::new();
+    let mut roots: Vec<_> = parents
+        .iter()
+        .rev()
+        .filter(|x| !nested.contains(x) && seen.insert(*x))
+        .collect();
+    roots.reverse();
+
     let mut levels = HashMap::new();
-    for root in parents.iter().filter(|x| !nested.contains(x)) {
-        let mut queue = VecDeque::from([(root, 0)]);
-        while let Some((node, level)) = queue.pop_front() {
-            if let Some(nodes) =
-                children.get(node).filter(|_| level < policies.len())
-            {
-                queue.extend(nodes.iter().map(|x| (x, level + 1)));
+    let mut cycle = None;
+    for root in roots {
+        let mut back_edges = HashSet::new();
+        let order = visit_subjects(
+            root,
+            &children,
+            &mut HashSet::new(),
+            &mut back_edges,
+            &mut cycle,
+        );
+        let mut depths = HashMap::from([(root, 0)]);
+        for node in order.into_iter().rev() {
+            let level = depths[node];
+            for child in children.get(node).into_iter().flatten() {
+                if !back_edges.contains(&(node, child)) {
+                    let depth = depths.entry(child).or_insert(0);
+                    *depth = max(*depth, level + 1);
+                }
             }
             levels.insert(node.clone(), level);
         }
     }
-    levels
+
+    for node in nested {
+        levels.entry(node.clone()).or_insert(1);
+    }
+    if cycle.is_none() {
+        let mut done = HashSet::new();
+        for node in &parents {
+            if !done.contains(node) {
+                visit_subjects(
+                    node,
+                    &children,
+                    &mut done,
+                    &mut HashSet::new(),
+                    &mut cycle,
+                );
+            }
+        }
+    }
+    (levels, cycle)
 }
 
 type EventCallback = fn(&mut Enforcer, EventData);
@@ -610,7 +688,7 @@ impl Enforcer {
         });
     }
 
-    fn sort_policies(&mut self) {
+    fn sort_policies(&mut self) -> Option<Vec<String>> {
         let model = self.model.get_mut_model();
         let effects: HashMap<String, String> = model
             .get("e")
@@ -632,6 +710,10 @@ impl Enforcer {
             .filter(|asts| asts.keys().any(|k| uses_subject_priority(k)))
             .and_then(|_| model.get("g").and_then(|asts| asts.get("g")))
             .map(|ast| subject_hierarchy(&ast.policy));
+        let (hierarchy, cycle) = match hierarchy {
+            Some((levels, cycle)) => (Some(levels), cycle),
+            None => (None, None),
+        };
 
         if let Some(asts) = model.get_mut("p") {
             for (ptype, ast) in asts.iter_mut() {
@@ -673,6 +755,7 @@ impl Enforcer {
                 ast.policy = policies.into_iter().collect();
             }
         }
+        cycle
     }
 
     pub(crate) fn register_g_functions(&mut self) -> Result<()> {
@@ -1060,13 +1143,20 @@ impl CoreApi for Enforcer {
         self.matcher_index.reset();
         self.model.clear_policy();
         self.adapter.load_policy(&mut *self.model).await?;
-        self.sort_policies();
+        let cycle = self.sort_policies();
 
         if self.auto_build_role_links {
             self.build_role_links()?;
         }
 
-        Ok(())
+        match cycle {
+            Some(cycle) => Err(ModelError::Other(format!(
+                "cycle detected: {}",
+                cycle.join(" -> ")
+            ))
+            .into()),
+            None => Ok(()),
+        }
     }
 
     async fn load_filtered_policy<'a>(&mut self, f: Filter<'a>) -> Result<()> {
@@ -1075,13 +1165,20 @@ impl CoreApi for Enforcer {
         self.adapter
             .load_filtered_policy(&mut *self.model, f)
             .await?;
-        self.sort_policies();
+        let cycle = self.sort_policies();
 
         if self.auto_build_role_links {
             self.build_role_links()?;
         }
 
-        Ok(())
+        match cycle {
+            Some(cycle) => Err(ModelError::Other(format!(
+                "cycle detected: {}",
+                cycle.join(" -> ")
+            ))
+            .into()),
+            None => Ok(()),
+        }
     }
 
     #[inline]
@@ -2643,5 +2740,70 @@ m = r.sub == p.sub && regexMatch(r.obj, p.obj) && keyMatch2(r.act, p.act)
 
         assert!(e.enforce(("192.168.2.123", "data1", "read")).unwrap());
         assert!(e.enforce(("I am alice", "data1", "read")).is_err());
+    }
+
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
+    async fn test_subject_priority_with_cyclic_roles() {
+        let m = DefaultModel::from_str(
+            r#"
+[request_definition]
+r = sub, obj, act
+
+[policy_definition]
+p = sub, obj, act, eft
+
+[role_definition]
+g = _, _
+
+[policy_effect]
+e = subjectPriority(p.eft) || deny
+
+[matchers]
+m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
+"#,
+        )
+        .await
+        .unwrap();
+
+        let mut e = Enforcer::new(m, StringAdapter::new("")).await.unwrap();
+        let err = e
+            .set_adapter(StringAdapter::new(
+                r#"
+p, r1, data1, read, deny
+p, alice, data1, read, allow
+p, r3, data1, read, allow
+g, alice, r1
+g, r1, r2
+g, r2, r1
+g, r2, r3
+"#,
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cycle detected"));
+        assert!(e.enforce(("alice", "data1", "read")).unwrap());
+        assert!(!e.enforce(("r1", "data1", "read")).unwrap());
+
+        let err = e
+            .set_adapter(StringAdapter::new(
+                r#"
+p, a, data1, read, allow
+p, b, data1, read, deny
+g, a, b
+g, b, a
+"#,
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("cycle detected: "));
+        assert!(e.enforce(("a", "data1", "read")).unwrap());
+        assert!(e.enforce(("b", "data1", "read")).is_ok());
     }
 }

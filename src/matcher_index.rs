@@ -588,15 +588,6 @@ g = _, _, _
         let mut links = vec![];
         for _ in 0..120 {
             let mut link = vec![subject(&mut rng), rng.pick("r", 20)];
-            if kind == Kind::SubjectPriority {
-                // Keep the role graph acyclic: subject_hierarchy does not
-                // terminate in reasonable time on cycles.
-                let parent = rng.next(20);
-                link[1] = format!("r{}", parent);
-                if link[0].starts_with('r') {
-                    link[0] = rng.pick("u", 30);
-                }
-            }
             if domains {
                 link.push(domain(&mut rng));
             }
@@ -610,7 +601,9 @@ g = _, _, _
             }
         }
         if kind == Kind::SubjectPriority {
-            e.load_policy().await.unwrap();
+            if let Err(err) = e.load_policy().await {
+                assert!(err.to_string().contains("cycle detected"));
+            }
         }
 
         e.matcher_index.hits.store(0, Ordering::Relaxed);
