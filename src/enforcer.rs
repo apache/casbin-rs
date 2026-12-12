@@ -284,21 +284,16 @@ impl Enforcer {
         }
 
         let compiled;
-        let (m_source, m_ast_compiled) = if let Some(default_model) =
-            self.model.as_any().downcast_ref::<DefaultModel>()
-        {
-            let (source, ast) = default_model
-                .get_compiled_matcher_with_source("m")
-                .ok_or_else(|| {
-                    crate::error::Error::ModelError(
-                        crate::error::ModelError::M(
-                            "Matcher 'm' not compiled".to_string(),
-                        ),
-                    )
-                })?;
+        let cached = self
+            .model
+            .as_any()
+            .downcast_ref::<DefaultModel>()
+            .and_then(|m| {
+                m.get_compiled_matcher_with_source("m", &m_ast.value)
+            });
+        let (m_source, m_ast_compiled) = if let Some((source, ast)) = cached {
             (Cow::Borrowed(source), ast)
         } else {
-            // Fallback to original compilation (for other Model implementations)
             let source = escape_eval(&m_ast.value);
             compiled = self
                 .engine
@@ -407,22 +402,16 @@ impl Enforcer {
         }
 
         let compiled;
-        let (m_source, m_ast_compiled) = if let Some(default_model) =
-            self.model.as_any().downcast_ref::<DefaultModel>()
-        {
-            let (source, ast) = default_model
-                .get_compiled_matcher_with_source(&ctx.m_type)
-                .ok_or_else(|| {
-                    crate::error::Error::ModelError(
-                        crate::error::ModelError::M(format!(
-                            "Matcher '{}' not compiled",
-                            ctx.m_type
-                        )),
-                    )
-                })?;
+        let cached = self
+            .model
+            .as_any()
+            .downcast_ref::<DefaultModel>()
+            .and_then(|m| {
+                m.get_compiled_matcher_with_source(&ctx.m_type, &m_ast.value)
+            });
+        let (m_source, m_ast_compiled) = if let Some((source, ast)) = cached {
             (Cow::Borrowed(source), ast)
         } else {
-            // Fallback to original compilation (for other Model implementations)
             let source = escape_eval(&m_ast.value);
             compiled = self
                 .engine
@@ -2805,5 +2794,43 @@ g, b, a
         assert!(err.to_string().contains("cycle detected: "));
         assert!(e.enforce(("a", "data1", "read")).unwrap());
         assert!(e.enforce(("b", "data1", "read")).is_ok());
+    }
+
+    #[cfg_attr(
+        all(feature = "runtime-async-std", not(target_arch = "wasm32")),
+        async_std::test
+    )]
+    #[cfg_attr(
+        all(feature = "runtime-tokio", not(target_arch = "wasm32")),
+        tokio::test
+    )]
+    async fn test_matcher_changed_through_model_is_used() {
+        let mut e = Enforcer::new(
+            "examples/basic_model.conf",
+            "examples/basic_policy.csv",
+        )
+        .await
+        .unwrap();
+        assert!(!e.enforce(("alice", "data1", "write")).unwrap());
+
+        e.get_mut_model()
+            .add_def("m", "m", "r.sub == p.sub && r.obj == p.obj");
+        assert!(e.enforce(("alice", "data1", "write")).unwrap());
+        assert!(!e.enforce(("alice", "data2", "write")).unwrap());
+
+        e.get_mut_model().add_def(
+            "m",
+            "m2",
+            "r.sub == p.sub && r.act == p.act",
+        );
+        assert!(e
+            .enforce_with_context(
+                crate::EnforceContext {
+                    m_type: "m2".to_owned(),
+                    ..crate::EnforceContext::new("")
+                },
+                ("alice", "data2", "read")
+            )
+            .unwrap());
     }
 }

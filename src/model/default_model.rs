@@ -44,7 +44,7 @@ pub struct DefaultModel {
     pub(crate) model: HashMap<String, AssertionMap>,
     // Precompiled matcher expressions - compiled during Model initialization
     // Keys are full matcher names (e.g., "m", "m2", "m3")
-    compiled_matchers: HashMap<String, (String, AST)>,
+    compiled_matchers: HashMap<String, (String, String, AST)>,
 }
 
 impl DefaultModel {
@@ -69,8 +69,10 @@ impl DefaultModel {
                     })?;
 
                 // Directly use the complete matcher key as HashMap key
-                self.compiled_matchers
-                    .insert(key.clone(), (source.into_owned(), compiled));
+                self.compiled_matchers.insert(
+                    key.clone(),
+                    (assertion.value.clone(), source.into_owned(), compiled),
+                );
             }
         }
         Ok(())
@@ -79,16 +81,24 @@ impl DefaultModel {
     // Gets the precompiled matcher - O(1) lookup, simple and direct
     #[inline]
     pub fn get_compiled_matcher(&self, key: &str) -> Option<&AST> {
-        self.compiled_matchers.get(key).map(|(_, ast)| ast)
+        self.model
+            .get("m")
+            .and_then(|asts| asts.get(key))
+            .and_then(|ast| {
+                self.get_compiled_matcher_with_source(key, &ast.value)
+            })
+            .map(|(_, ast)| ast)
     }
 
     pub(crate) fn get_compiled_matcher_with_source(
         &self,
         key: &str,
+        value: &str,
     ) -> Option<(&str, &AST)> {
         self.compiled_matchers
             .get(key)
-            .map(|(source, ast)| (source.as_str(), ast))
+            .filter(|(compiled_value, _, _)| compiled_value == value)
+            .map(|(_, source, ast)| (source.as_str(), ast))
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn from_file<P: AsRef<ioPath>>(p: P) -> Result<DefaultModel> {
