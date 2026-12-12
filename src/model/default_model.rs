@@ -44,7 +44,7 @@ pub struct DefaultModel {
     pub(crate) model: HashMap<String, AssertionMap>,
     // Precompiled matcher expressions - compiled during Model initialization
     // Keys are full matcher names (e.g., "m", "m2", "m3")
-    compiled_matchers: HashMap<String, AST>,
+    compiled_matchers: HashMap<String, (String, AST)>,
 }
 
 impl DefaultModel {
@@ -56,10 +56,9 @@ impl DefaultModel {
         // Only compile matchers from the 'm' section
         if let Some(assertions) = self.model.get("m") {
             for (key, assertion) in assertions {
+                let source = crate::util::escape_eval(&assertion.value);
                 let compiled = engine
-                    .compile_expression(crate::util::escape_eval(
-                        &assertion.value,
-                    ))
+                    .compile_expression(source.as_ref())
                     .map_err(|e| {
                         crate::error::Error::ModelError(
                             crate::error::ModelError::M(format!(
@@ -70,7 +69,8 @@ impl DefaultModel {
                     })?;
 
                 // Directly use the complete matcher key as HashMap key
-                self.compiled_matchers.insert(key.clone(), compiled);
+                self.compiled_matchers
+                    .insert(key.clone(), (source.into_owned(), compiled));
             }
         }
         Ok(())
@@ -79,7 +79,16 @@ impl DefaultModel {
     // Gets the precompiled matcher - O(1) lookup, simple and direct
     #[inline]
     pub fn get_compiled_matcher(&self, key: &str) -> Option<&AST> {
-        self.compiled_matchers.get(key)
+        self.compiled_matchers.get(key).map(|(_, ast)| ast)
+    }
+
+    pub(crate) fn get_compiled_matcher_with_source(
+        &self,
+        key: &str,
+    ) -> Option<(&str, &AST)> {
+        self.compiled_matchers
+            .get(key)
+            .map(|(source, ast)| (source.as_str(), ast))
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn from_file<P: AsRef<ioPath>>(p: P) -> Result<DefaultModel> {

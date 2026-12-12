@@ -38,6 +38,7 @@ mod internal_api;
 mod logger;
 mod macros;
 mod management_api;
+mod matcher_index;
 mod model;
 mod rbac;
 mod rbac_api;

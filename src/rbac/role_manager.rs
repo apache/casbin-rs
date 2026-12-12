@@ -36,4 +36,14 @@ pub trait RoleManager: Send + Sync {
     fn has_link(&self, name1: &str, name2: &str, domain: Option<&str>) -> bool;
     fn get_roles(&self, name: &str, domain: Option<&str>) -> Vec<String>;
     fn get_users(&self, name: &str, domain: Option<&str>) -> Vec<String>;
+    /// Returns name and every role it inherits, that is, exactly the names n
+    /// for which has_link(name, n, domain) is true, or None when they cannot
+    /// be listed.
+    fn get_linked_roles(
+        &self,
+        _name: &str,
+        _domain: Option<&str>,
+    ) -> Option<Vec<String>> {
+        None
+    }
 }

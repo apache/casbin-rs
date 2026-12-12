@@ -198,7 +198,7 @@ fn b_benchmark_rbac_model_small(c: &mut Criterion) {
     .unwrap();
 
     e.build_role_links().unwrap();
-    c.bench_function("benchmark_role_manager_small", |b| {
+    c.bench_function("benchmark_rbac_model_small", |b| {
         b.iter(|| e.enforce(("user501", "data9", "read")).unwrap())
     });
 }
@@ -322,7 +322,7 @@ fn b_benchmark_rbac_model_medium(c: &mut Criterion) {
 
     e.build_role_links().unwrap();
     c.bench_function("benchmark_rbac_model_medium", |b| {
-        b.iter(|| e.enforce(("user5001", "data15", "read")).unwrap())
+        b.iter(|| e.enforce(("user5001", "data99", "read")).unwrap())
     });
 }
 
@@ -362,7 +362,7 @@ fn b_benchmark_cached_rbac_model_medium(c: &mut Criterion) {
 
     e.build_role_links().unwrap();
     c.bench_function("benchmark_cached_rbac_model_medium", |b| {
-        b.iter(|| e.enforce_mut(("user5001", "data15", "read")).unwrap())
+        b.iter(|| e.enforce_mut(("user5001", "data99", "read")).unwrap())
     });
 }
 
@@ -444,8 +444,8 @@ fn b_benchmark_rbac_model_large(c: &mut Criterion) {
     .unwrap();
 
     e.build_role_links().unwrap();
-    c.bench_function("b_benchmark_rbac_model_large", |b| {
-        b.iter(|| e.enforce(("user50001", "data1500", "read")).unwrap())
+    c.bench_function("benchmark_rbac_model_large", |b| {
+        b.iter(|| e.enforce(("user50001", "data999", "read")).unwrap())
     });
 }
 
@@ -485,7 +485,7 @@ fn b_benchmark_cached_rbac_model_large(c: &mut Criterion) {
 
     e.build_role_links().unwrap();
     c.bench_function("benchmark_cached_rbac_model_large", |b| {
-        b.iter(|| e.enforce_mut(("user50001", "data1500", "read")).unwrap())
+        b.iter(|| e.enforce_mut(("user50001", "data999", "read")).unwrap())
     });
 }
 

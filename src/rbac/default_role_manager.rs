@@ -622,6 +622,50 @@ impl RoleManager for DefaultRoleManager {
 
         res.into_iter().collect()
     }
+
+    fn get_linked_roles(
+        &self,
+        name: &str,
+        domain: Option<&str>,
+    ) -> Option<Vec<String>> {
+        if self.role_matching_fn.is_some() {
+            return None;
+        }
+
+        let matched_domains = self.matched_domains(domain);
+        let mut seen = HashSet::new();
+        let mut res = vec![name.to_owned()];
+        for domain in &matched_domains {
+            let graph = &self.all_domains[domain];
+            let role1 = match self.all_domains_indices[domain].get(name) {
+                Some(role1) => *role1,
+                None => {
+                    match graph.node_indices().find(|&i| graph[i] == name) {
+                        Some(role1) => role1,
+                        None => continue,
+                    }
+                }
+            };
+
+            matching_bfs::search(
+                graph,
+                role1,
+                self.max_hierarchy_level,
+                false,
+                |node| {
+                    let role_name = &graph[node];
+                    if role_name != name
+                        && (matched_domains.len() == 1
+                            || seen.insert(role_name.as_str()))
+                    {
+                        res.push(role_name.clone());
+                    }
+                    false
+                },
+            );
+        }
+        Some(res)
+    }
 }
 
 mod matching_bfs {

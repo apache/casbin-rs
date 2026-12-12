@@ -24,9 +24,10 @@ use crate::{
     error::{ModelError, PolicyError, RequestError},
     get_or_err, get_or_err_with_context,
     management_api::MgmtApi,
+    matcher_index::{Candidates, MatcherIndex, MIN_INDEXED_POLICY_SIZE},
     model::{
-        function_map::register_fallible_functions, key_match, FunctionMap,
-        Model, OperatorFunction,
+        function_map::register_fallible_functions, key_match, Assertion,
+        FunctionMap, Model, OperatorFunction,
     },
     rbac::{DefaultRoleManager, RoleManager},
     register_g_function,
@@ -55,7 +56,7 @@ use rhai::{
         ArithmeticPackage, BasicArrayPackage, BasicMapPackage, LogicPackage,
         Package,
     },
-    Dynamic, Engine, EvalAltResult, ImmutableString, Scope,
+    Dynamic, Engine, EvalAltResult, ImmutableString, Scope, AST,
 };
 
 def_package! {
@@ -74,6 +75,7 @@ def_package! {
 static CASBIN_PACKAGE: Lazy<CasbinPackage> = Lazy::new(CasbinPackage::new);
 
 use std::{
+    borrow::Cow,
     cmp::{max, Reverse},
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -117,7 +119,9 @@ pub struct Enforcer {
     adapter: Box<dyn Adapter>,
     fm: FunctionMap,
     eft: Box<dyn Effector>,
+    default_effector: bool,
     rm_map: HashMap<String, Arc<RwLock<dyn RoleManager>>>,
+    pub(crate) matcher_index: MatcherIndex,
     enabled: bool,
     auto_save: bool,
     auto_build_role_links: bool,
@@ -201,30 +205,31 @@ impl Enforcer {
             scope.push_constant_dynamic(rtoken, rval.to_owned());
         }
 
-        let policies = p_ast.get_policy();
-        let (policy_len, scope_len) = (policies.len(), scope.len());
-        let eft_token = format!("{}_eft", p_ast.key);
-        let eft_index = p_ast.tokens.iter().position(|x| x == &eft_token);
-
-        let mut eft_stream =
-            self.eft.new_stream(&e_ast.value, max(policy_len, 1));
-        let m_ast_compiled = if let Some(default_model) =
+        let compiled;
+        let (m_source, m_ast_compiled) = if let Some(default_model) =
             self.model.as_any().downcast_ref::<DefaultModel>()
         {
-            default_model.get_compiled_matcher("m").ok_or_else(|| {
-                crate::error::Error::ModelError(crate::error::ModelError::M(
-                    "Matcher 'm' not compiled".to_string(),
-                ))
-            })?
+            let (source, ast) = default_model
+                .get_compiled_matcher_with_source("m")
+                .ok_or_else(|| {
+                    crate::error::Error::ModelError(
+                        crate::error::ModelError::M(
+                            "Matcher 'm' not compiled".to_string(),
+                        ),
+                    )
+                })?;
+            (Cow::Borrowed(source), ast)
         } else {
             // Fallback to original compilation (for other Model implementations)
-            &self
+            let source = escape_eval(&m_ast.value);
+            compiled = self
                 .engine
-                .compile_expression(escape_eval(&m_ast.value))
-                .map_err(Into::<Box<EvalAltResult>>::into)?
+                .compile_expression(source.as_ref())
+                .map_err(Into::<Box<EvalAltResult>>::into)?;
+            (source, &compiled)
         };
 
-        if policy_len == 0 {
+        if p_ast.get_policy().is_empty() {
             // No policy rows: bind policy tokens to unit so that only the
             // parts of the matcher that do not depend on a policy can allow.
             for token in p_ast.tokens.iter() {
@@ -241,58 +246,35 @@ impl Enforcer {
                 EffectKind::Indeterminate
             };
 
+            let mut eft_stream = self.eft.new_stream(&e_ast.value, 1);
             eft_stream.push_effect(eft);
 
             return Ok((eft_stream.next(), None));
         }
 
-        for pvals in policies {
-            scope.rewind(scope_len);
-
-            if p_ast.tokens.len() != pvals.len() {
-                return Err(PolicyError::UnmatchPolicyDefinition(
-                    p_ast.tokens.len(),
-                    pvals.len(),
-                )
-                .into());
-            }
-            for (ptoken, pval) in p_ast.tokens.iter().zip(pvals.iter()) {
-                scope.push_constant(ptoken, pval.to_owned());
-            }
-
-            let eval_result = self
-                .engine
-                .eval_ast_with_scope::<bool>(&mut scope, m_ast_compiled)?;
-            let eft = match eft_index {
-                Some(j) if eval_result => {
-                    let p_eft = &pvals[j];
-                    if p_eft == "deny" {
-                        EffectKind::Deny
-                    } else if p_eft == "allow" {
-                        EffectKind::Allow
-                    } else {
-                        EffectKind::Indeterminate
-                    }
-                }
-                None if eval_result => EffectKind::Allow,
-                _ => EffectKind::Indeterminate,
-            };
-
-            if eft_stream.push_effect(eft) {
-                break;
-            }
+        if let Some(Candidates { rules, positions }) =
+            self.matcher_index_candidates("m", &m_source, r_ast, p_ast, rvals)
+        {
+            let (authorized, indices) = self.eval_policies(
+                &mut scope,
+                p_ast,
+                &e_ast.value,
+                m_ast_compiled,
+                positions.iter().map(|&i| &rules[i]),
+            )?;
+            return Ok((
+                authorized,
+                indices.map(|x| x.into_iter().map(|i| positions[i]).collect()),
+            ));
         }
 
-        Ok((eft_stream.next(), {
-            #[cfg(feature = "explain")]
-            {
-                eft_stream.explain()
-            }
-            #[cfg(not(feature = "explain"))]
-            {
-                None
-            }
-        }))
+        self.eval_policies(
+            &mut scope,
+            p_ast,
+            &e_ast.value,
+            m_ast_compiled,
+            p_ast.get_policy().iter(),
+        )
     }
 
     pub(crate) fn private_enforce_with_context(
@@ -346,35 +328,32 @@ impl Enforcer {
             scope.push_constant_dynamic(rtoken, rval.to_owned());
         }
 
-        let policies = p_ast.get_policy();
-        let (policy_len, scope_len) = (policies.len(), scope.len());
-        let eft_token = format!("{}_eft", p_ast.key);
-        let eft_index = p_ast.tokens.iter().position(|x| x == &eft_token);
-
-        let mut eft_stream =
-            self.eft.new_stream(&e_ast.value, max(policy_len, 1));
-        let m_ast_compiled = if let Some(default_model) =
+        let compiled;
+        let (m_source, m_ast_compiled) = if let Some(default_model) =
             self.model.as_any().downcast_ref::<DefaultModel>()
         {
-            default_model.get_compiled_matcher(&ctx.m_type).ok_or_else(
-                || {
+            let (source, ast) = default_model
+                .get_compiled_matcher_with_source(&ctx.m_type)
+                .ok_or_else(|| {
                     crate::error::Error::ModelError(
                         crate::error::ModelError::M(format!(
                             "Matcher '{}' not compiled",
                             ctx.m_type
                         )),
                     )
-                },
-            )?
+                })?;
+            (Cow::Borrowed(source), ast)
         } else {
             // Fallback to original compilation (for other Model implementations)
-            &self
+            let source = escape_eval(&m_ast.value);
+            compiled = self
                 .engine
-                .compile_expression(escape_eval(&m_ast.value))
-                .map_err(Into::<Box<EvalAltResult>>::into)?
+                .compile_expression(source.as_ref())
+                .map_err(Into::<Box<EvalAltResult>>::into)?;
+            (source, &compiled)
         };
 
-        if policy_len == 0 {
+        if p_ast.get_policy().is_empty() {
             // No policy rows: bind policy tokens to unit so that only the
             // parts of the matcher that do not depend on a policy can allow.
             for token in p_ast.tokens.iter() {
@@ -391,9 +370,89 @@ impl Enforcer {
                 EffectKind::Indeterminate
             };
 
+            let mut eft_stream = self.eft.new_stream(&e_ast.value, 1);
             eft_stream.push_effect(eft);
 
             return Ok((eft_stream.next(), None));
+        }
+
+        if let Some(Candidates { rules, positions }) = self
+            .matcher_index_candidates(
+                &ctx.m_type,
+                &m_source,
+                r_ast,
+                p_ast,
+                rvals,
+            )
+        {
+            let (authorized, indices) = self.eval_policies(
+                &mut scope,
+                p_ast,
+                &e_ast.value,
+                m_ast_compiled,
+                positions.iter().map(|&i| &rules[i]),
+            )?;
+            return Ok((
+                authorized,
+                indices.map(|x| x.into_iter().map(|i| positions[i]).collect()),
+            ));
+        }
+
+        self.eval_policies(
+            &mut scope,
+            p_ast,
+            &e_ast.value,
+            m_ast_compiled,
+            p_ast.get_policy().iter(),
+        )
+    }
+
+    fn matcher_index_candidates(
+        &self,
+        m_key: &str,
+        source: &str,
+        r_ast: &Assertion,
+        p_ast: &Assertion,
+        rvals: &[Dynamic],
+    ) -> Option<Candidates> {
+        if self.matcher_index.disabled
+            || !self.default_effector
+            || p_ast.get_policy().len() < MIN_INDEXED_POLICY_SIZE
+        {
+            return None;
+        }
+        self.matcher_index.candidates(
+            m_key,
+            source,
+            r_ast,
+            p_ast,
+            self.model.get_model().get("g"),
+            &self.fm.fm,
+            &self.rm_map,
+            rvals,
+        )
+    }
+
+    // Evaluates the rules in order and merges their effects. The rules left
+    // out by the matcher index cannot match, so the default effector reaches
+    // the same decision when it merges the candidates as a policy of their
+    // own, and no candidates behave like one rule that does not match.
+    fn eval_policies<'a>(
+        &self,
+        scope: &mut Scope,
+        p_ast: &Assertion,
+        effect: &str,
+        matcher: &AST,
+        policies: impl ExactSizeIterator<Item = &'a Vec<String>>,
+    ) -> Result<(bool, Option<Vec<usize>>)> {
+        let scope_len = scope.len();
+        let eft_token = format!("{}_eft", p_ast.key);
+        let eft_index = p_ast.tokens.iter().position(|x| x == &eft_token);
+
+        let policy_len = policies.len();
+        let mut eft_stream = self.eft.new_stream(effect, max(policy_len, 1));
+        if policy_len == 0 {
+            eft_stream.push_effect(EffectKind::Indeterminate);
         }
 
         for pvals in policies {
@@ -410,9 +469,8 @@ impl Enforcer {
                 scope.push_constant(ptoken, pval.to_owned());
             }
 
-            let eval_result = self
-                .engine
-                .eval_ast_with_scope::<bool>(&mut scope, m_ast_compiled)?;
+            let eval_result =
+                self.engine.eval_ast_with_scope::<bool>(scope, matcher)?;
             let eft = match eft_index {
                 Some(j) if eval_result => {
                     let p_eft = &pvals[j];
@@ -655,7 +713,9 @@ impl CoreApi for Enforcer {
             adapter,
             fm,
             eft,
+            default_effector: true,
             rm_map: HashMap::new(),
+            matcher_index: MatcherIndex::default(),
             enabled: true,
             auto_save: true,
             auto_build_role_links: true,
@@ -700,6 +760,7 @@ impl CoreApi for Enforcer {
 
     #[inline]
     fn add_function(&mut self, fname: &str, f: OperatorFunction) {
+        self.matcher_index.reset();
         self.fm.add_function(fname, f.clone());
         Self::register_function(&mut self.engine, fname, f);
     }
@@ -711,6 +772,7 @@ impl CoreApi for Enforcer {
 
     #[inline]
     fn get_mut_model(&mut self) -> &mut dyn Model {
+        self.matcher_index.reset();
         &mut *self.model
     }
 
@@ -798,6 +860,7 @@ impl CoreApi for Enforcer {
 
     async fn set_model<M: TryIntoModel>(&mut self, m: M) -> Result<()> {
         self.model = m.try_into_model().await?;
+        self.matcher_index.reset();
 
         // If using DefaultModel, recompile matcher expressions
         if let Some(default_model) =
@@ -820,6 +883,7 @@ impl CoreApi for Enforcer {
     #[inline]
     fn set_effector(&mut self, e: Box<dyn Effector>) {
         self.eft = e;
+        self.default_effector = false;
     }
 
     /// Enforce decides whether a "subject" can access a "object" with the operation "action",
@@ -993,6 +1057,7 @@ impl CoreApi for Enforcer {
     }
 
     async fn load_policy(&mut self) -> Result<()> {
+        self.matcher_index.reset();
         self.model.clear_policy();
         self.adapter.load_policy(&mut *self.model).await?;
         self.sort_policies();
@@ -1005,6 +1070,7 @@ impl CoreApi for Enforcer {
     }
 
     async fn load_filtered_policy<'a>(&mut self, f: Filter<'a>) -> Result<()> {
+        self.matcher_index.reset();
         self.model.clear_policy();
         self.adapter
             .load_filtered_policy(&mut *self.model, f)
@@ -1031,6 +1097,7 @@ impl CoreApi for Enforcer {
     async fn save_policy(&mut self) -> Result<()> {
         assert!(!self.is_filtered(), "cannot save filtered policy");
 
+        self.matcher_index.reset();
         self.adapter.save_policy(&mut *self.model).await?;
 
         let mut policies = self.get_all_policy();
@@ -1049,6 +1116,7 @@ impl CoreApi for Enforcer {
         if self.auto_save {
             self.adapter.clear_policy().await?;
         }
+        self.matcher_index.reset();
         self.model.clear_policy();
         if self.auto_build_role_links {
             for rm in self.rm_map.values() {
