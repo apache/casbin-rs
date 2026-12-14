@@ -82,14 +82,14 @@ fn b_benchmark_basic_model(c: &mut Criterion) {
 
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_basic_model(c: &mut Criterion) {
-    let mut e = await_future(CachedEnforcer::new(
+    let e = await_future(CachedEnforcer::new(
         "examples/basic_model.conf",
         "examples/basic_policy.csv",
     ))
     .unwrap();
     c.bench_function("benchmark_cached_basic_model", |b| {
         b.iter(|| {
-            e.enforce_mut(("alice", "data1", "read")).unwrap();
+            e.enforce(("alice", "data1", "read")).unwrap();
         })
     });
 }
@@ -109,14 +109,14 @@ fn b_benchmark_rbac_model(c: &mut Criterion) {
 
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_rbac_model(c: &mut Criterion) {
-    let mut e = await_future(CachedEnforcer::new(
+    let e = await_future(CachedEnforcer::new(
         "examples/rbac_model.conf",
         "examples/rbac_policy.csv",
     ))
     .unwrap();
     c.bench_function("benchmark_cached_rbac_model", |b| {
         b.iter(|| {
-            e.enforce_mut(("alice", "data2", "read")).unwrap();
+            e.enforce(("alice", "data2", "read")).unwrap();
         })
     });
 }
@@ -239,7 +239,7 @@ fn b_benchmark_cached_rbac_model_small(c: &mut Criterion) {
 
     e.build_role_links().unwrap();
     c.bench_function("benchmark_cached_rbac_model_small", |b| {
-        b.iter(|| e.enforce_mut(("user501", "data9", "read")).unwrap())
+        b.iter(|| e.enforce(("user501", "data9", "read")).unwrap())
     });
 }
 
@@ -362,7 +362,7 @@ fn b_benchmark_cached_rbac_model_medium(c: &mut Criterion) {
 
     e.build_role_links().unwrap();
     c.bench_function("benchmark_cached_rbac_model_medium", |b| {
-        b.iter(|| e.enforce_mut(("user5001", "data99", "read")).unwrap())
+        b.iter(|| e.enforce(("user5001", "data99", "read")).unwrap())
     });
 }
 
@@ -485,7 +485,7 @@ fn b_benchmark_cached_rbac_model_large(c: &mut Criterion) {
 
     e.build_role_links().unwrap();
     c.bench_function("benchmark_cached_rbac_model_large", |b| {
-        b.iter(|| e.enforce_mut(("user50001", "data999", "read")).unwrap())
+        b.iter(|| e.enforce(("user50001", "data999", "read")).unwrap())
     });
 }
 
@@ -502,13 +502,13 @@ fn b_benchmark_rbac_with_resource_roles(c: &mut Criterion) {
 
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_rbac_with_resource_roles(c: &mut Criterion) {
-    let mut e = await_future(CachedEnforcer::new(
+    let e = await_future(CachedEnforcer::new(
         "examples/rbac_with_resource_roles_model.conf",
         "examples/rbac_with_resource_roles_policy.csv",
     ))
     .unwrap();
     c.bench_function("benchmark_cached_rbac_with_resource_roles", |b| {
-        b.iter(|| e.enforce_mut(("alice", "data1", "read")).unwrap());
+        b.iter(|| e.enforce(("alice", "data1", "read")).unwrap());
     });
 }
 
@@ -525,16 +525,13 @@ fn b_benchmark_rbac_model_with_domains(c: &mut Criterion) {
 
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_rbac_model_with_domains(c: &mut Criterion) {
-    let mut e = await_future(CachedEnforcer::new(
+    let e = await_future(CachedEnforcer::new(
         "examples/rbac_with_domains_model.conf",
         "examples/rbac_with_domains_policy.csv",
     ))
     .unwrap();
     c.bench_function("benchmark_cached_rbac_model_with_domains", |b| {
-        b.iter(|| {
-            e.enforce_mut(("alice", "domain1", "data1", "read"))
-                .unwrap()
-        })
+        b.iter(|| e.enforce(("alice", "domain1", "data1", "read")).unwrap())
     });
 }
 
@@ -559,9 +556,8 @@ fn b_benchmark_abac_model(c: &mut Criterion) {
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_abac_model(c: &mut Criterion) {
     use serde::Serialize;
-    let mut e =
-        await_future(CachedEnforcer::new("examples/abac_model.conf", ()))
-            .unwrap();
+    let e = await_future(CachedEnforcer::new("examples/abac_model.conf", ()))
+        .unwrap();
 
     #[derive(Serialize, Hash)]
     struct Book<'a> {
@@ -569,7 +565,7 @@ fn b_benchmark_cached_abac_model(c: &mut Criterion) {
     }
     c.bench_function("benchmark_cached_abac_model", |b| {
         b.iter(|| {
-            e.enforce_mut(("alice", Book { owner: "alice" }, "read"))
+            e.enforce(("alice", Book { owner: "alice" }, "read"))
                 .unwrap()
         })
     });
@@ -591,14 +587,14 @@ fn b_benchmark_key_match(c: &mut Criterion) {
 
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_key_match(c: &mut Criterion) {
-    let mut e = await_future(CachedEnforcer::new(
+    let e = await_future(CachedEnforcer::new(
         "examples/keymatch_model.conf",
         "examples/keymatch_policy.csv",
     ))
     .unwrap();
     c.bench_function("benchmark_cached_key_match", |b| {
         b.iter(|| {
-            e.enforce_mut(("alice", "/alice_data/resource1", "GET"))
+            e.enforce(("alice", "/alice_data/resource1", "GET"))
                 .unwrap()
         })
     });
@@ -617,13 +613,13 @@ fn b_benchmark_rbac_with_deny(c: &mut Criterion) {
 
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_rbac_with_deny(c: &mut Criterion) {
-    let mut e = await_future(CachedEnforcer::new(
+    let e = await_future(CachedEnforcer::new(
         "examples/rbac_with_deny_model.conf",
         "examples/rbac_with_deny_policy.csv",
     ))
     .unwrap();
     c.bench_function("benchmark_cached_rbac_with_deny", |b| {
-        b.iter(|| e.enforce_mut(("alice", "data1", "read")).unwrap())
+        b.iter(|| e.enforce(("alice", "data1", "read")).unwrap())
     });
 }
 
@@ -640,13 +636,13 @@ fn b_benchmark_priority_model(c: &mut Criterion) {
 
 #[cfg(feature = "cached")]
 fn b_benchmark_cached_priority_model(c: &mut Criterion) {
-    let mut e = await_future(CachedEnforcer::new(
+    let e = await_future(CachedEnforcer::new(
         "examples/priority_model.conf",
         "examples/priority_policy.csv",
     ))
     .unwrap();
     c.bench_function("benchmark_cached_priority_model", |b| {
-        b.iter(|| e.enforce_mut(("alice", "data1", "read")).unwrap())
+        b.iter(|| e.enforce(("alice", "data1", "read")).unwrap())
     });
 }
 

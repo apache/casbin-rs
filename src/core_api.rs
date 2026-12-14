@@ -98,6 +98,9 @@ pub trait CoreApi: Send + Sync {
     ) -> Result<bool>
     where
         Self: Sized;
+    #[deprecated(
+        note = "`enforce` already reads and writes the cache, use `enforce` instead"
+    )]
     fn enforce_mut<ARGS: EnforceArgs>(&mut self, rvals: ARGS) -> Result<bool>
     where
         Self: Sized;
