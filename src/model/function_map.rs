@@ -525,10 +525,22 @@ pub fn ip_match(key1: &str, key2: &str) -> bool {
 }
 
 #[cfg(feature = "ip")]
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
+#[cfg(feature = "ip")]
 fn try_ip_match(key1: &str, key2: &str) -> Result<bool, String> {
-    let ip_addr1 = key1
-        .parse::<IpAddr>()
-        .map_err(|_| format!("{:?} is not an IP address", key1))?;
+    let ip_addr1 = canonicalize_ip(
+        key1.parse::<IpAddr>()
+            .map_err(|_| format!("{:?} is not an IP address", key1))?,
+    );
     let invalid_ip2 =
         || format!("{:?} is neither an IP address nor a CIDR", key2);
 
@@ -539,20 +551,20 @@ fn try_ip_match(key1: &str, key2: &str) -> Result<bool, String> {
     if key2_split.len() == 2 {
         let ip_netmask =
             key2_split[1].parse::<u8>().map_err(|_| invalid_ip2())?;
-        let ip_network = IpNetwork::new_truncate(ip_addr2, ip_netmask)
-            .map_err(|_| invalid_ip2())?;
+        let ip_network = match (ip_addr2, ip_netmask) {
+            (IpAddr::V6(v6), 96..=128) => match v6.to_ipv4_mapped() {
+                Some(v4) => {
+                    IpNetwork::new_truncate(IpAddr::V4(v4), ip_netmask - 96)
+                }
+                None => IpNetwork::new_truncate(ip_addr2, ip_netmask),
+            },
+            _ => IpNetwork::new_truncate(ip_addr2, ip_netmask),
+        }
+        .map_err(|_| invalid_ip2())?;
         return Ok(ip_network.contains(ip_addr1));
     }
 
-    if let (IpAddr::V4(ip_addr1_new), IpAddr::V6(ip_addr2_new)) =
-        (ip_addr1, ip_addr2)
-    {
-        if let Some(ip_addr2_new) = ip_addr2_new.to_ipv4() {
-            return Ok(ip_addr2_new == ip_addr1_new);
-        }
-    }
-
-    Ok(ip_addr1 == ip_addr2)
+    Ok(ip_addr1 == canonicalize_ip(ip_addr2))
 }
 
 // glob_match determines whether key1 matches the pattern of key2 using glob pattern
@@ -926,7 +938,23 @@ mod tests {
         assert!(ip_match("::1", "::0:1"));
         assert!(ip_match("192.168.1.1", "192.168.1.1"));
         assert!(ip_match("127.0.0.1", "::ffff:127.0.0.1"));
+        assert!(ip_match("::ffff:127.0.0.1", "127.0.0.1"));
         assert!(ip_match("192.168.2.123", "192.168.2.0/24"));
+        assert!(ip_match("::ffff:192.168.2.123", "192.168.2.0/24"));
+        assert!(ip_match("192.168.2.123", "::ffff:192.168.2.0/120"));
+        assert!(ip_match("::ffff:192.168.2.123", "::ffff:192.168.2.0/120"));
+        assert!(!ip_match("192.168.3.1", "::ffff:192.168.2.0/120"));
+        assert!(ip_match("192.168.2.123", "::ffff:0.0.0.0/96"));
+        assert!(ip_match("127.0.0.1", "::ffff:127.0.0.1/128"));
+        assert!(!ip_match("127.0.0.2", "::ffff:127.0.0.1/128"));
+        assert!(ip_match("::1", "::1/128"));
+        assert!(!ip_match("0.0.0.1", "::1"));
+        assert!(!ip_match("0.0.0.1", "::1/128"));
+        assert!(!ip_match("0.0.0.0", "::"));
+        assert!(!ip_match("127.0.0.1", "::127.0.0.1"));
+        assert!(!ip_match("::127.0.0.1", "127.0.0.1"));
+        assert!(!ip_match("::127.0.0.1", "127.0.0.0/8"));
+        assert!(!ip_match("192.168.2.123", "::/0"));
         assert!(!ip_match("::1", "127.0.0.2"));
         assert!(!ip_match("192.168.2.189", "192.168.1.134/26"));
     }
@@ -937,9 +965,11 @@ mod tests {
         assert!(!ip_match("I am alice", "127.0.0.1"));
         assert!(!ip_match("127.0.0.1", "I am alice"));
         assert!(!ip_match("127.0.0.1", "127.0.0.0/99"));
+        assert!(!ip_match("127.0.0.1", "::ffff:127.0.0.1/129"));
         assert!(try_ip_match("I am alice", "127.0.0.1").is_err());
         assert!(try_ip_match("127.0.0.1", "I am alice").is_err());
         assert!(try_ip_match("127.0.0.1", "127.0.0.0/99").is_err());
+        assert!(try_ip_match("127.0.0.1", "::ffff:127.0.0.1/129").is_err());
     }
 
     #[test]
